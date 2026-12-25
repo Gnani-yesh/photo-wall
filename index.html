@@ -43,6 +43,9 @@
   .fill { position: absolute; inset: 0; background: #fff; }
   #night { background: #000; }
   .s { position: absolute; max-width: none; will-change: transform; -webkit-user-drag: none; pointer-events: none; }
+  .s > * { position: absolute; inset: 0; width: 100%; height: 100%; }
+  .s > img { opacity: 0; transition: opacity .45s ease; }
+  .s > img.on { opacity: 1; }
   #bar { position: absolute; inset: 0; pointer-events: none; }
   #bar > * { pointer-events: auto; }
   .round { position: absolute; width: 48px; height: 48px; border-radius: 50%; display: grid; place-items: center; transition: scale .35s cubic-bezier(.3, 1.6, .5, 1); }
@@ -54,7 +57,7 @@
   .round:disabled { opacity: .35; cursor: default; }
   #place { position: absolute; left: 0; right: 0; top: calc(32px + env(safe-area-inset-top)); text-align: center; font-weight: 600; font-variant-numeric: tabular-nums; pointer-events: none; }
   #strip { position: absolute; left: 0; right: 0; bottom: calc(12px + env(safe-area-inset-bottom)); height: 68px; touch-action: none; cursor: grab; overflow: hidden; -webkit-mask: linear-gradient(90deg, transparent, #000 14%, #000 86%, transparent); mask: linear-gradient(90deg, transparent, #000 14%, #000 86%, transparent); }
-  #strip img { position: absolute; left: 50%; top: 10px; width: 48px; height: 48px; margin-left: -24px; object-fit: cover; pointer-events: none; }
+  #strip img { position: absolute; left: 50%; top: 10px; width: 48px; height: 48px; margin-left: -24px; object-fit: cover; pointer-events: none; transition: opacity .3s; }
   #empty { position: fixed; inset: 0; display: grid; place-content: center; padding: 24px; text-align: center; }
   @media (hover: none) { #prev, #next { display: none; } }
   @media (max-width: 600px) { #top { padding-left: 20px; } h1 { font-size: 30px; } }
@@ -237,7 +240,7 @@
           const s = document.createElement("canvas"); s.width = half; s.height = half * 1.25;
           const sc = s.getContext("2d"); sc.imageSmoothingQuality = "low"; sc.drawImage(b.steps.at(-1), 0, 0, half, half * 1.25); b.steps.push(s);
         }
-        b.cv = cv; b.at = performance.now();
+        b.im = im; b.cv = cv; b.at = performance.now();
       }).catch(() => {}).finally(() => { loading--; feed(); wake(); });
     }
   }
@@ -245,12 +248,12 @@
   function sizeSky() { sky.width = Math.round(W * dpr); sky.height = Math.round(H * dpr); }
   sizeSky();
 
-  let hero = null, hot = null, pressed = null, shown = [], fading = false;
+  let hero = null, heroAge = 0, hot = null, pressed = null, shown = [], fading = false;
   const lifted = new Map();                      // photos that are currently real elements
   const shine = document.createElement("div"); shine.id = "shine";
 
   function drawWall() {
-    const z = zoom.x, now = performance.now(), kind = z * dpr > 400 ? "s" : "t"; shown = []; fading = false;
+    const z = zoom.x, now = performance.now(), kind = z * dpr > 400 ? "s" : "t"; shown = []; fading = false; if (hero && ++heroAge <= 4) fading = true;
     const span = half => 1.28 * (B + Math.max(0, 1 + z * .3 / half - reach(B)) / M);
     const cw = span(W / 2) * W / 2 / z, ch = span(H / 2) * H / 2 / z * 1.05;
     if (!lost) clearSky();
@@ -262,8 +265,9 @@
         const k = clamp(bloom.x * 2.1 - p.r * .8, 0, 1), e = k * k * (3 - 2 * k), i = photoAt(c, r), key = c + ":" + r;
         const x = W / 2 + (p.x - W / 2) * lerp(.55, 1, e), y = H / 2 + (p.y - H / 2) * lerp(.55, 1, e), w = w0 * lerp(.3, 1, e), h = w * 1.25;
         const cell = { key, c, r, i, x, y, w, s: p.r }; shown.push(cell);
-        if (key === hero || e <= 0) continue;
-        const up = lifted.get(key); if (up) { up.seen = now; up.cell = cell; if (up.ready) continue; }
+        // When a photo changes hands between the wall and a real element, both show it for a few frames so no gap can appear
+        if ((key === hero && heroAge > 3) || e <= 0) continue;
+        const up = lifted.get(key); if (up) { up.seen = now; up.cell = cell; if (up.ready && ++up.age > 3 && !up.out) continue; }
         if (lost) continue;
         const b = bake(i, kind), other = baked[kind === "s" ? "t" : "s"].get(i), a = b.cv ? (calm.matches ? 1 : clamp((now - b.at) / 450, 0, 1)) : 0;
         if (a < 1) { if (b.cv) fading = true; paint(other?.cv ? other : null, i, x, y, w, h, e); }     // a sharper copy fades in over the softer one
@@ -275,7 +279,9 @@
     if (m) ring.style.cssText = `width:${m.w + 14}px;height:${m.w * 1.25 + 14}px;border-radius:${m.w * .15 + 7}px;transform:translate(${m.x - m.w / 2 - 7}px,${m.y - m.w * .625 - 7}px)`;
     for (const [key, f] of lifted) {
       const still = f.s.x === f.s.t && f.rx.x === f.rx.t && f.ry.x === f.ry.t;
-      if (f.seen !== now || (still && key !== hot && key !== pressed)) { setDown(key); if (f.seen === now) fading = true; continue; }
+      if (f.age <= 4) fading = true;
+      if (f.seen === now && still && key !== hot && key !== pressed) { f.out++; fading = true; } else f.out = 0;
+      if (f.seen !== now || f.out > 4) { setDown(key); continue; }
       const { x, y, w } = f.cell;
       f.el.style.transform = `translate3d(${x - f.w / 2}px,${y - f.w * .625}px,0) scale(${w / f.w * f.s.x}) rotateX(${f.rx.x}deg) rotateY(${f.ry.x}deg)`;
     }
@@ -289,7 +295,7 @@
     const el = document.createElement("div"), b = [baked.s.get(cell.i), baked.t.get(cell.i)].find(b => b?.cv), w = zoom.x;
     el.className = "t"; el.style.cssText = `width:${w}px;height:${w * 1.25}px;border-radius:${w * .15}px`;
     if (b) { const cv = document.createElement("canvas"); cv.width = b.cv.width; cv.height = b.cv.height; const c = cv.getContext("2d"); outline(c, cv.width, cv.height); c.clip(); c.drawImage(b.cv, 0, 0); el.append(cv); }
-    f = { el, w, cell, ready: !!b, seen: 0, s: new Spring(1, .4, .7), rx: new Spring(0, .4, .75), ry: new Spring(0, .4, .75) };
+    f = { el, w, cell, ready: !!b, seen: 0, age: 0, out: 0, s: new Spring(1, .4, .7), rx: new Spring(0, .4, .75), ry: new Spring(0, .4, .75) };
     lifted.set(cell.key, f); wall.append(el); return f;
   }
   function setDown(key) { const f = lifted.get(key); if (!f) return; f.el.remove(); f.s.drop(); f.rx.drop(); f.ry.drop(); lifted.delete(key); if (hot === key) hot = null; }
@@ -417,14 +423,28 @@
   };
   function slideFor(i) {
     let s = slides.get(i); if (s) return s;
-    const el = new Image(); el.className = "s"; el.draggable = false; el.alt = `Photo ${i + 1} of ${N}`; el.src = src(i, "s"); $("slides").append(el);
-    s = { i, el, x: new Spring(0, .4, .86), y: new Spring(0, .4, .86), s: new Spring(1, .4, .86), c: new Spring(0, .36, 1), sharp: false };
-    sizeSlide(s); slides.set(i, s); return s;
+    const el = document.createElement("div"); el.className = "s"; el.setAttribute("role", "img"); el.setAttribute("aria-label", `Photo ${i + 1} of ${N}`);
+    // Start from the copy the wall already has, so there is a picture from the very first frame
+    const have = [baked.s.get(i), baked.t.get(i)].find(b => b?.im);
+    if (have) { const cv = document.createElement("canvas"); cv.width = have.im.naturalWidth; cv.height = have.im.naturalHeight; cv.getContext("2d").drawImage(have.im, 0, 0); el.append(cv); }
+    $("slides").append(el);
+    s = { i, el, x: new Spring(0, .4, .86), y: new Spring(0, .4, .86), s: new Spring(1, .4, .86), c: new Spring(0, .36, 1), sharp: false, best: have ? (have === baked.s.get(i) ? 2 : 1) : 0 };
+    sizeSlide(s); slides.set(i, s); if (!have) layer(s, "t", 1); return s;
   }
-  function sizeSlide(s) { const f = s.f = fit(s.i); s.el.style.cssText = `width:${f.w}px;height:${f.h}px;left:${f.cx - f.w / 2}px;top:${f.cy - f.h / 2}px`; }
+  function sizeSlide(s) { const f = s.f = fit(s.i); s.el.style.cssText = `width:${f.w}px;height:${f.h}px;left:${f.cx - f.w / 2}px;top:${f.cy - f.h / 2}px;background:rgb(${tints[s.i]})`; }
   function sharpen(i) {
     const s = slides.get(i); if (!s || s.sharp) return; s.sharp = true;
-    const im = new Image(); im.src = src(i, "l"); im.decode().then(() => { s.el.src = im.src; }).catch(() => {});
+if (s.best < 2) layer(s, "s", 2); layer(s, "l", 3);
+  }
+  /* Sharper copies are laid over the softer one and faded in once fully unpacked. Nothing underneath is ever
+     removed or swapped, because browsers can blank a picture for a moment when its file changes. */
+  function layer(s, kind, rank) {
+    const im = new Image(); im.alt = ""; im.draggable = false; im.src = src(s.i, kind);
+    im.decode().then(() => {
+      if (rank <= s.best || slides.get(s.i) !== s) return;
+      s.best = rank; im.style.zIndex = rank; s.el.append(im); im.getBoundingClientRect();
+      requestAnimationFrame(() => requestAnimationFrame(() => im.classList.add("on")));
+    }).catch(() => { if (kind === "l") s.sharp = false; });
   }
   function dropSlide(s) { s.el.remove(); for (const k of ["x", "y", "s", "c"]) s[k].drop(); slides.delete(s.i); }
 
@@ -450,7 +470,7 @@
     for (const [i, el] of thumbs) if (i < from || i > to) { el.remove(); thumbs.delete(i); }
     for (let i = from; i <= to; i++) {
       let el = thumbs.get(i);
-      if (!el) { el = new Image(); el.alt = ""; el.draggable = false; el.src = src(i, "t"); strip.append(el); thumbs.set(i, el); }
+      if (!el) { el = new Image(); el.alt = ""; el.draggable = false; el.src = src(i, "t"); if (!el.complete) { const o = el; o.style.opacity = 0; o.onload = () => { o.style.opacity = 1; }; } strip.append(el); thumbs.set(i, el); }
       const d = i - p, near = Math.max(0, 1 - Math.abs(d)), w = 25 + 23 * near;
       el.style.transform = `translate3d(${d * THUMB + Math.sign(d) * Math.min(1, Math.abs(d)) * 17}px,0,0)`;
       el.style.clipPath = `inset(${3 * (1 - near)}px ${(48 - w) / 2}px round ${6 + 3 * near}px)`;
@@ -459,7 +479,7 @@
 
   // Where photo `s` sits on the wall when it goes home
   function seat(s) { const [c, r] = hero.split(":").map(Number), p = pose(cellX(c), cellY(c, r), zoom.t); return { x: p.x - s.f.cx, y: p.y - s.f.cy, s: zoom.t * p.s / s.f.vw }; }
-  function claim(key) { hero = key; if (key) setDown(key); }
+  function claim(key) { if (key !== hero) heroAge = 0; hero = key; if (key) setDown(key); }
   function setCur(i) {
     if (i === cur && hero) return;
     const old = slides.get(cur); cur = i; label();
@@ -493,11 +513,18 @@
     s.x.to(h.x, s.x.v + vX, .42, .86); s.y.to(h.y, s.y.v + vY, .42, .86); s.s.to(h.s, undefined, .4, .92); s.c.to(1, undefined, .32, 1);
     veil.to(0, undefined, .36); dark.to(0); bar.to(0, undefined, .22); recede.to(0);
   }
-  function finish() {
-    closing = false; claim(null); drawWall();
-    viewer.close();
-    for (const s of [...slides.values()]) dropSlide(s);
-    for (const el of thumbs.values()) el.remove(); thumbs.clear();
+  let landing = false;
+  function finish() {                            // the wall shows the photo again first, then the viewer lets go of it
+    if (landing) return; landing = true;
+    const s = slides.get(cur); for (const k of ["x", "y", "s", "c"]) s[k].set(s[k].t);
+    drawViewer(); claim(null); drawWall();
+    let n = 4; const wait = () => {
+      if (n--) { requestAnimationFrame(wait); return; }
+      landing = closing = false; viewer.close();
+      for (const s of [...slides.values()]) dropSlide(s);
+      for (const el of thumbs.values()) el.remove(); thumbs.clear();
+    };
+    requestAnimationFrame(wait);
   }
   function reopen() {                            // catch the photo while it is flying home
     closing = false; veil.to(1); bar.to(1); recede.to(1); const s = slideFor(cur); s.c.to(0); return s;
@@ -521,7 +548,7 @@
 
   const fingers = new Map(); let g = null, tapTimer = 0, lastTap = null;
   viewer.addEventListener("pointerdown", e => {
-    if (e.button || e.target.closest("button")) return;
+    if (e.button || landing || e.target.closest("button")) return;
     fingers.set(e.pointerId, { x: e.clientX, y: e.clientY });
     if (strip.contains(e.target)) { g = { kind: "strip", x: e.clientX, y: e.clientY, from: page.x, track: new Track(), moved: false }; g.track.add(e); page.set(page.x); return; }
     const caught = closing, s = closing ? reopen() : slideFor(cur);
@@ -637,7 +664,7 @@
     drawWall();
     const p = clamp(position(), -.12, 2.12), sv = clamp(Math.abs(zoom.v) / zoom.x, 0, 3);
     thumb.style.transform = `translateX(${p * 100}%) scale(${1 + sv * .05}, ${1 - sv * .035})`;
-    if (viewer.open) {
+    if (viewer.open && !landing) {
       drawViewer(); const s = slides.get(cur);
       if (closing && s && Math.abs(s.x.x - s.x.t) < .6 && Math.abs(s.y.x - s.y.t) < .6 && Math.abs(s.s.x / s.s.t - 1) < .004 && Math.hypot(s.x.v, s.y.v) < 25 && veil.x < .02) finish();
       else if (!closing && Math.abs(page.x - cur) < .02) for (const i of [cur, cur + 1, cur - 1]) { if (i >= 0 && i < N) { slideFor(i); sharpen(i); } }
