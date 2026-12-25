@@ -25,6 +25,7 @@
   .t canvas { display: block; width: 100%; height: 100%; }
   #shine { position: absolute; inset: 0; border-radius: inherit; pointer-events: none; }
   #wall:focus { outline: none; }
+  #ring { position: absolute; left: 0; top: 0; border: 4px solid #0071e3; pointer-events: none; }
   #top { position: fixed; inset: 0 0 auto; padding: calc(22px + env(safe-area-inset-top)) 28px 56px; background: linear-gradient(#fff 30%, rgba(255, 255, 255, .72) 62%, rgba(255, 255, 255, 0)); pointer-events: none; }
   h1 { font: 700 34px/1.1 -apple-system, "SF Pro Display", Inter, "Segoe UI", system-ui, sans-serif; letter-spacing: -.022em; }
 
@@ -104,6 +105,7 @@
   class Spring {
     constructor(x, response = .42, damping = 1) { this.x = this.t = x; this.v = 0; this.r = response; this.d = damping; springs.add(this); }
     to(t, v, response, damping) { this.t = t; if (v !== undefined) this.v = v; if (response) this.r = response; if (damping) this.d = damping; wake(); return this; }
+    follow(x) { return this.to(x, undefined, .07, 1); }      // stays with a finger, minus its tiny steps
     set(x) { this.x = this.t = x; this.v = 0; wake(); return this; }
     step(dt, eps) {
       if (calm.matches) { this.x = this.t; this.v = 0; return false; }
@@ -149,6 +151,7 @@
   const bloom = new Spring(calm.matches ? 1 : 0, 1.5, 1);
   const recede = new Spring(0, .5, 1);
   const glideX = new Spring(0, .3, 1), glideY = new Spring(0, .3, 1);   // wheel and keys, in px
+  const hand = { x: 0, y: 0, x2: 0, y2: 0 };                   // finger movement not yet passed on to the wall, in px
   let gx = 0, gy = 0, vx = 0, vy = 0, anchor = { x: 0, y: 0 }, pinchZ = 0;
 
   /* The lens: full size in the middle, shrinking and gathering towards the edges */
@@ -163,7 +166,52 @@
 
   /* The whole wall is one canvas. Each photo is cropped and rounded once, then only moved around.
      A photo you point at or press becomes a real element, so it can tilt and cast a shadow. */
-  const sky = $("sky"), ctx = sky.getContext("2d"), dpr = Math.min(devicePixelRatio || 1, 2);
+  const sky = $("sky"), ring = document.createElement("div"); ring.id = "ring"; ring.hidden = true; wall.append(ring);
+  /* Drawn by the graphics chip. Photos blend smoothly between sizes and their edges can sit between
+     pixels, so slow movement has no steps in it. */
+  const gl = sky.getContext("webgl2", { alpha: false, antialias: false }), ctx = gl ? null : sky.getContext("2d");
+  const dpr = Math.min(devicePixelRatio || 1, gl ? 3 : 2);
+  let U = null, epoch = 0, lost = false;
+  function setupGL() {
+    const make = (type, code) => { const o = gl.createShader(type); gl.shaderSource(o, "#version 300 es\nprecision highp float;\n" + code); gl.compileShader(o); return o; };
+    const prog = gl.createProgram();
+    gl.attachShader(prog, make(gl.VERTEX_SHADER, `uniform vec4 box; uniform vec2 screen; out vec2 p;
+      void main() { vec2 c = vec2(gl_VertexID & 1, gl_VertexID >> 1) * 2. - 1.; p = c * (box.zw * .5 + 1.); vec2 q = (box.xy + p) / screen * 2. - 1.; gl_Position = vec4(q.x, -q.y, 0, 1); }`));
+    gl.attachShader(prog, make(gl.FRAGMENT_SHADER, `uniform vec4 box; uniform sampler2D photo; uniform vec4 tint; uniform float alpha; in vec2 p; out vec4 o;
+      void main() { float L = box.z * .19; vec2 e = abs(p) - box.zw * .5, q = max(e + L, 0.) / L;
+        float d = q.x > 0. && q.y > 0. ? (pow(pow(q.x, 2.7) + pow(q.y, 2.7), 1. / 2.7) - 1.) * L : max(e.x, e.y);
+        vec3 c = mix(texture(photo, clamp(p / box.zw + .5, 0., 1.), -.35).rgb, tint.rgb, tint.a); o = vec4(c, alpha * clamp(.5 - d, 0., 1.)); }`));
+    gl.linkProgram(prog); gl.useProgram(prog);
+    U = Object.fromEntries(["box", "screen", "tint", "alpha"].map(n => [n, gl.getUniformLocation(prog, n)]));
+    gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA); gl.clearColor(1, 1, 1, 1); epoch++;
+  }
+  if (gl) {
+    setupGL();
+    sky.addEventListener("webglcontextlost", e => { e.preventDefault(); lost = true; });      // phones do this in the background
+    sky.addEventListener("webglcontextrestored", () => { lost = false; setupGL(); wake(); });
+  }
+  function texture(b) {
+    if (b.tex && b.epoch === epoch) { gl.bindTexture(gl.TEXTURE_2D, b.tex); return; }
+    b.tex = gl.createTexture(); b.epoch = epoch; gl.bindTexture(gl.TEXTURE_2D, b.tex);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, b.cv); gl.generateMipmap(gl.TEXTURE_2D);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  }
+  function clearSky() {
+    if (gl) { gl.viewport(0, 0, sky.width, sky.height); gl.uniform2f(U.screen, W * dpr, H * dpr); gl.clear(gl.COLOR_BUFFER_BIT); }
+    else { ctx.setTransform(dpr, 0, 0, dpr, 0, 0); ctx.globalAlpha = 1; ctx.clearRect(0, 0, W, H); ctx.imageSmoothingQuality = "low"; }
+  }
+  function paint(b, i, x, y, w, h, alpha) {       // b: a loaded photo, or null for its plain tint
+    if (gl) {
+      if (b) texture(b); else gl.bindTexture(gl.TEXTURE_2D, null);
+      const t = tints[i]; gl.uniform4f(U.tint, t[0] / 255, t[1] / 255, t[2] / 255, b ? 0 : 1); gl.uniform1f(U.alpha, alpha);
+      gl.uniform4f(U.box, x * dpr, y * dpr, w * dpr, h * dpr); gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4); return;
+    }
+    ctx.globalAlpha = alpha;
+    if (!b) { ctx.fillStyle = `rgb(${tints[i]})`; ctx.save(); ctx.translate(x - w / 2, y - h / 2); outline(ctx, w, h); ctx.fill(); ctx.restore(); return; }
+    let n = 0; while (n < b.steps.length - 1 && b.steps[n + 1].width >= w * dpr * .9) n++;
+    ctx.drawImage(b.steps[n], x - w / 2, y - h / 2, w, h);
+  }
   const baked = { t: new Map(), s: new Map() }, KEEP = { t: 220, s: 36 };
   function outline(c, w, h) {                    // continuous corners, not plain quarter circles
     const L = w * .19, k = L * .27;
@@ -174,7 +222,7 @@
   function bake(i, kind) {
     let b = baked[kind].get(i); if (b) { baked[kind].delete(i); baked[kind].set(i, b); return b; }
     b = { cv: null, at: 0 }; baked[kind].set(i, b); queue.push([i, kind, b]); feed();
-    if (baked[kind].size > KEEP[kind]) baked[kind].delete(baked[kind].keys().next().value);
+    if (baked[kind].size > KEEP[kind]) { const old = baked[kind].keys().next().value, o = baked[kind].get(old); if (o.tex && o.epoch === epoch) gl.deleteTexture(o.tex); baked[kind].delete(old); }
     return b;
   }
   function feed() {
@@ -183,9 +231,9 @@
       im.decode().then(() => {
         const w = kind === "t" ? 320 : 640, h = w * 1.25, cv = document.createElement("canvas"); cv.width = w; cv.height = h;
         const c = cv.getContext("2d"), k = Math.max(w / im.naturalWidth, h / im.naturalHeight), iw = im.naturalWidth * k, ih = im.naturalHeight * k;
-        outline(c, w, h); c.clip(); c.imageSmoothingQuality = "high"; c.drawImage(im, (w - iw) / 2, (h - ih) / 2, iw, ih);
+        if (!gl) { outline(c, w, h); c.clip(); } c.imageSmoothingQuality = "high"; c.drawImage(im, (w - iw) / 2, (h - ih) / 2, iw, ih);
         b.steps = [cv];                          // halved copies: the browser's own smooth scaling is too slow to do every frame
-        for (let half = w / 2; half >= 40; half /= 2) {
+        for (let half = w / 2; !gl && half >= 40; half /= 2) {
           const s = document.createElement("canvas"); s.width = half; s.height = half * 1.25;
           const sc = s.getContext("2d"); sc.imageSmoothingQuality = "low"; sc.drawImage(b.steps.at(-1), 0, 0, half, half * 1.25); b.steps.push(s);
         }
@@ -193,8 +241,8 @@
       }).catch(() => {}).finally(() => { loading--; feed(); wake(); });
     }
   }
-  const tints = photos.map(p => { const n = parseInt(p.c.slice(1), 16), f = v => Math.round(255 - (255 - v) * .12); return `rgb(${f(n >> 16)},${f(n >> 8 & 255)},${f(n & 255)})`; });
-  function sizeSky() { sky.width = W * dpr; sky.height = H * dpr; }
+  const tints = photos.map(p => { const n = parseInt(p.c.slice(1), 16), f = v => Math.round(255 - (255 - v) * .12); return [f(n >> 16), f(n >> 8 & 255), f(n & 255)]; });
+  function sizeSky() { sky.width = Math.round(W * dpr); sky.height = Math.round(H * dpr); }
   sizeSky();
 
   let hero = null, hot = null, pressed = null, shown = [], fading = false;
@@ -202,10 +250,10 @@
   const shine = document.createElement("div"); shine.id = "shine";
 
   function drawWall() {
-    const z = zoom.x, now = performance.now(), kind = z * dpr > 350 ? "s" : "t"; shown = []; fading = false;
+    const z = zoom.x, now = performance.now(), kind = z * dpr > 400 ? "s" : "t"; shown = []; fading = false;
     const span = half => 1.28 * (B + Math.max(0, 1 + z * .3 / half - reach(B)) / M);
     const cw = span(W / 2) * W / 2 / z, ch = span(H / 2) * H / 2 / z * 1.05;
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0); ctx.globalAlpha = 1; ctx.clearRect(0, 0, W, H); ctx.imageSmoothingQuality = "low";
+    if (!lost) clearSky();
     for (let c = Math.ceil((cam.x - cw) / PX); cellX(c) <= cam.x + cw; c++) {
       const o = mod(c, 2) ? .5 : 0;
       for (let r = Math.ceil((cam.y - ch) / PY - o); cellY(c, r) <= cam.y + ch; r++) {
@@ -216,18 +264,15 @@
         const cell = { key, c, r, i, x, y, w, s: p.r }; shown.push(cell);
         if (key === hero || e <= 0) continue;
         const up = lifted.get(key); if (up) { up.seen = now; up.cell = cell; if (up.ready) continue; }
-        let b = bake(i, kind); if (!b.cv) { const alt = baked[kind === "s" ? "t" : "s"].get(i); if (alt?.cv) b = alt; }
-        const a = b.cv ? (calm.matches ? 1 : clamp((now - b.at) / 450, 0, 1)) : 0;
-        if (a < 1) {
-          if (b.cv) fading = true;
-          ctx.globalAlpha = e; ctx.fillStyle = tints[i]; ctx.save(); ctx.translate(x - w / 2, y - h / 2); outline(ctx, w, h); ctx.fill(); ctx.restore();
-        }
-        if (a > 0) { ctx.globalAlpha = e * a; let n = 0; while (n < b.steps.length - 1 && b.steps[n + 1].width >= w * dpr * .9) n++; ctx.drawImage(b.steps[n], x - w / 2, y - h / 2, w, h); }
+        if (lost) continue;
+        const b = bake(i, kind), other = baked[kind === "s" ? "t" : "s"].get(i), a = b.cv ? (calm.matches ? 1 : clamp((now - b.at) / 450, 0, 1)) : 0;
+        if (a < 1) { if (b.cv) fading = true; paint(other?.cv ? other : null, i, x, y, w, h, e); }     // a sharper copy fades in over the softer one
+        if (a > 0) paint(b, i, x, y, w, h, e * a);
       }
     }
-    if (ringed && !viewer.open) {                // keyboard: ring around the photo Enter will open
-      const m = middle(); if (m) { ctx.save(); ctx.globalAlpha = 1; ctx.translate(m.x - m.w / 2 - 5, m.y - m.w * .625 - 5); outline(ctx, m.w + 10, m.w * 1.25 + 10); ctx.lineWidth = 4; ctx.strokeStyle = "#0071e3"; ctx.stroke(); ctx.restore(); }
-    }
+    const m = ringed && !viewer.open ? middle() : null;      // keyboard only: outlines the photo Enter will open
+    ring.hidden = !m;
+    if (m) ring.style.cssText = `width:${m.w + 14}px;height:${m.w * 1.25 + 14}px;border-radius:${m.w * .15 + 7}px;transform:translate(${m.x - m.w / 2 - 7}px,${m.y - m.w * .625 - 7}px)`;
     for (const [key, f] of lifted) {
       const still = f.s.x === f.s.t && f.rx.x === f.rx.t && f.ry.x === f.ry.t;
       if (f.seen !== now || (still && key !== hot && key !== pressed)) { setDown(key); if (f.seen === now) fading = true; continue; }
@@ -243,7 +288,7 @@
     let f = lifted.get(cell.key); if (f) return f;
     const el = document.createElement("div"), b = [baked.s.get(cell.i), baked.t.get(cell.i)].find(b => b?.cv), w = zoom.x;
     el.className = "t"; el.style.cssText = `width:${w}px;height:${w * 1.25}px;border-radius:${w * .15}px`;
-    if (b) { const cv = document.createElement("canvas"); cv.width = b.cv.width; cv.height = b.cv.height; cv.getContext("2d").drawImage(b.cv, 0, 0); el.append(cv); }
+    if (b) { const cv = document.createElement("canvas"); cv.width = b.cv.width; cv.height = b.cv.height; const c = cv.getContext("2d"); outline(c, cv.width, cv.height); c.clip(); c.drawImage(b.cv, 0, 0); el.append(cv); }
     f = { el, w, cell, ready: !!b, seen: 0, s: new Spring(1, .4, .7), rx: new Spring(0, .4, .75), ry: new Spring(0, .4, .75) };
     lifted.set(cell.key, f); wall.append(el); return f;
   }
@@ -265,7 +310,7 @@
 
   const touches = new Map();
   let travel = 0, track = new Track();
-  const stop = () => { vx = vy = 0; glideX.set(0); glideY.set(0); gx = gy = 0; };
+  const stop = () => { vx = vy = hand.x = hand.y = hand.x2 = hand.y2 = 0; glideX.set(0); glideY.set(0); gx = gy = 0; };
   wall.addEventListener("pointerdown", e => {
     if (e.button || viewer.open) return;
     if (!touches.size) { travel = Math.hypot(vx, vy) > 60 ? 7 : 0; track = new Track(); }   // touching a gliding wall only stops it
@@ -281,12 +326,12 @@
     if (touches.size === 2) {
       const q = [...touches].find(([id]) => id !== e.pointerId)[1];
       const d0 = Math.hypot(p.x - q.x, p.y - q.y), d1 = Math.hypot(e.clientX - q.x, e.clientY - q.y);
-      cam.x -= dx / 2 / zoom.x; cam.y -= dy / 2 / zoom.x;
+      hand.x += dx / 2; hand.y += dy / 2;
       if (d0 > 10) {
         pinchZ *= d1 / d0; anchor = { x: (e.clientX + q.x) / 2, y: (e.clientY + q.y) / 2 };
-        const lo = sizes[0], hi = sizes[2]; zoomNow(pinchZ < lo ? lo + rubber(pinchZ - lo, lo * .5) : pinchZ > hi ? hi + rubber(pinchZ - hi, hi * .5) : pinchZ);
+        const lo = sizes[0], hi = sizes[2]; zoom.follow(pinchZ < lo ? lo + rubber(pinchZ - lo, lo * .5) : pinchZ > hi ? hi + rubber(pinchZ - hi, hi * .5) : pinchZ);
       }
-    } else if (touches.size === 1 && travel > 5) { cam.x -= dx / zoom.x; cam.y -= dy / zoom.x; track.add(e); }
+    } else if (touches.size === 1 && travel > 5) { hand.x += dx; hand.y += dy; track.add(e); }
     p.x = e.clientX; p.y = e.clientY;
     if (travel > 5 && !wall.classList.contains("dragging")) { wall.classList.add("dragging"); calmDown(pressed); pressed = null; heat(null); }
     wake();
@@ -306,7 +351,6 @@
   addEventListener("blur", () => { touches.clear(); wall.classList.remove("dragging"); if (pressed) calmDown(pressed); pressed = null; });
 
   function shiftAnchor(z0, z1) { const k = 1 / z0 - 1 / z1; cam.x += (anchor.x - W / 2) * k; cam.y += (anchor.y - H / 2) * k; }
-  function zoomNow(z) { shiftAnchor(zoom.x, z); zoom.set(z); }
   const nearest = z => sizes.reduce((b, s, n) => (Math.abs(Math.log(s / z)) < Math.abs(Math.log(sizes[b] / z)) ? n : b), 0);
   function snap(n, middle) {
     level = n; if (middle) anchor = { x: W / 2, y: H / 2 };
@@ -343,7 +387,10 @@
   segs.addEventListener("pointercancel", () => { if (slide) snap(nearest(zoom.t), true); slide = null; });
   segs.addEventListener("click", e => { if (!e.detail && e.target.dataset.n) snap(+e.target.dataset.n, true); });
 
-  wall.addEventListener("focus", () => { ringed = wall.matches(":focus-visible"); wake(); });
+  // Safari calls the wall "keyboard focused" after a photo closes, so check for a real key press instead
+  let byKey = false;
+  addEventListener("keydown", () => { byKey = true; }, true); addEventListener("pointerdown", () => { byKey = false; }, true);
+  wall.addEventListener("focus", () => { ringed = byKey; wake(); });
   wall.addEventListener("blur", () => { ringed = false; wake(); });
   addEventListener("keydown", e => {
     if ((e.key === "Enter" || e.key === " ") && !viewer.open && e.target === wall) { e.preventDefault(); const m = middle(); if (m) { stop(); openPhoto(m); } return; }
@@ -503,14 +550,14 @@
       } else {
         if (!g.kind && g.moved) g.kind = Math.abs(dx) > Math.abs(dy) ? "page" : "pull";
         if (g.kind === "page") {
-          let to = g.p0 - dx / (W + PAGE_GAP); if (to < 0) to = rubber(to, .6); if (to > N - 1) to = N - 1 + rubber(to - N + 1, .6); page.set(to);
+          let to = g.p0 - dx / (W + PAGE_GAP); if (to < 0) to = rubber(to, .6); if (to > N - 1) to = N - 1 + rubber(to - N + 1, .6); page.follow(to);
         } else if (g.kind === "pull") {
           const down = Math.max(0, dy), k = 1 - clamp(down / H, 0, 1) * .5, f = k, ox = g.x - s.f.cx, oy = g.y - s.f.cy;
-          s.s.set(g.s0 * k); s.x.set(ox - (ox - g.x0) * f + dx); s.y.set(oy - (oy - g.y0) * f + (dy < 0 ? rubber(dy, H * .4) : dy));   // shrinks around your finger
+          s.s.follow(g.s0 * k); s.x.follow(ox - (ox - g.x0) * f + dx); s.y.follow(oy - (oy - g.y0) * f + (dy < 0 ? rubber(dy, H * .4) : dy));   // shrinks around your finger
           pullDim = clamp(down / H * 1.9, 0, .92);
         } else if (g.kind === "pan") {
           const mx = Math.max(0, (s.f.w * s.s.x - W) / 2), my = Math.max(0, (s.f.h * s.s.x - H) / 2), soft = (v, m, d) => (Math.abs(v) > m ? Math.sign(v) * m + rubber(v - Math.sign(v) * m, d * .5) : v);
-          s.x.set(soft(g.x0 + dx, mx, W)); s.y.set(soft(g.y0 + dy, my, H));
+          s.x.follow(soft(g.x0 + dx, mx, W)); s.y.follow(soft(g.y0 + dy, my, H));
         }
       }
     }
@@ -575,6 +622,13 @@
     for (const s of springs) if (s.step(dt, s === page || s === veil || s === bar || s === dark || s === recede || s === bloom || s.r === undefined ? .0004 : Math.abs(s.t) <= 5 ? .0008 : .05)) busy = true;
     if (zoom.x !== z0) shiftAnchor(z0, zoom.x);
     cam.x += (glideX.x - gx) / zoom.x; cam.y += (glideY.x - gy) / zoom.x; gx = glideX.x; gy = glideY.x;
+    if (hand.x || hand.y || hand.x2 || hand.y2) {                      // fingers report whole pixels; spreading each step over a few frames hides that
+      const f = calm.matches ? 1 : 1 - Math.exp(-dt / .022), ax = hand.x * f, ay = hand.y * f;
+      hand.x -= ax; hand.y -= ay; hand.x2 += ax; hand.y2 += ay;
+      const mx = hand.x2 * f, my = hand.y2 * f; hand.x2 -= mx; hand.y2 -= my; cam.x -= mx / zoom.x; cam.y -= my / zoom.x;
+      if (Math.hypot(hand.x, hand.y) + Math.hypot(hand.x2, hand.y2) < .02) hand.x = hand.y = hand.x2 = hand.y2 = 0; else busy = true;
+    }
+    if (touches.size || fingers.size) busy = true;
     if (!touches.size && (vx || vy)) {
       cam.x -= vx * dt / zoom.x; cam.y -= vy * dt / zoom.x;
       const f = Math.pow(.998, dt * 1000); vx *= f; vy *= f;           // the same slow-down as an iPhone list
