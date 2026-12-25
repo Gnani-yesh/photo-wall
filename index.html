@@ -55,7 +55,10 @@
   #prev { left: 22px; } #next { right: 22px; }
   #prev, #next { top: calc(50% - 40px); }
   .round:disabled { opacity: .35; cursor: default; }
-  #place { position: absolute; left: 0; right: 0; top: calc(32px + env(safe-area-inset-top)); text-align: center; font-weight: 600; font-variant-numeric: tabular-nums; pointer-events: none; }
+  #place { position: absolute; left: 76px; right: 76px; top: calc(22px + env(safe-area-inset-top)); text-align: center; font-variant-numeric: tabular-nums; pointer-events: none; }
+  #place b { display: block; font-size: 16px; font-weight: 600; }
+  #place span { font-size: 13px; color: #6e6e73; }
+  #note { position: absolute; left: 24px; right: 24px; bottom: calc(88px + env(safe-area-inset-bottom)); max-width: 560px; margin: 0 auto; text-align: center; text-wrap: balance; font-size: 16px; line-height: 1.35; pointer-events: none; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
   #strip { position: absolute; left: 0; right: 0; bottom: calc(12px + env(safe-area-inset-bottom)); height: 68px; touch-action: none; cursor: grab; overflow: hidden; -webkit-mask: linear-gradient(90deg, transparent, #000 14%, #000 86%, transparent); mask: linear-gradient(90deg, transparent, #000 14%, #000 86%, transparent); }
   #strip img { position: absolute; left: 50%; top: 10px; width: 48px; height: 48px; margin-left: -24px; object-fit: cover; pointer-events: none; transition: opacity .3s; }
   #empty { position: fixed; inset: 0; display: grid; place-content: center; padding: 24px; text-align: center; }
@@ -78,6 +81,7 @@
   <div id="slides"></div>
   <div id="bar">
     <p id="place" aria-live="polite"></p>
+    <p id="note" aria-live="polite"></p>
     <button id="close" class="round glass" aria-label="Close"><svg viewBox="0 0 20 20"><path d="M4 4l12 12M16 4L4 16"/></svg></button>
     <button id="prev" class="round glass" aria-label="Previous photo"><svg viewBox="0 0 20 20"><path d="M12.5 3.5L6 10l6.5 6.5"/></svg></button>
     <button id="next" class="round glass" aria-label="Next photo"><svg viewBox="0 0 20 20"><path d="M7.5 3.5L14 10l-6.5 6.5"/></svg></button>
@@ -416,14 +420,18 @@
   const slides = new Map(), thumbs = new Map();
   let cur = 0, closing = false, immersed = false, pullDim = 0;
 
+  const day = i => {
+    const d = photos[i].d; if (!d) return "";
+    const [y, m, n] = d.split("-").map(Number); return new Date(y, m - 1, n).toLocaleDateString("en-GB", { day: "numeric", month: "long", year: "numeric" });
+  };
   const fit = i => {
-    const p = photos[i], phone = W < 700, top = phone ? 84 : 78, bottom = 96, side = phone ? 0 : 96;
+    const p = photos[i], phone = W < 700, top = phone ? 84 : 78, bottom = p.t ? 146 : 96, side = phone ? 0 : 96;
     const k = Math.min((W - side * 2) / p.w, (H - top - bottom) / p.h, 1.5), w = p.w * k, h = p.h * k;
     return { w, h, cx: W / 2, cy: top + (H - top - bottom) / 2, vw: h / w > 1.25 ? w : h / 1.25 };   // vw: width showing when cropped like a tile
   };
   function slideFor(i) {
     let s = slides.get(i); if (s) return s;
-    const el = document.createElement("div"); el.className = "s"; el.setAttribute("role", "img"); el.setAttribute("aria-label", `Photo ${i + 1} of ${N}`);
+    const el = document.createElement("div"); el.className = "s"; el.setAttribute("role", "img"); el.setAttribute("aria-label", photos[i].t || `Photo ${i + 1} of ${N}`);
     // Start from the copy the wall already has, so there is a picture from the very first frame
     const have = [baked.s.get(i), baked.t.get(i)].find(b => b?.im);
     if (have) { const cv = document.createElement("canvas"); cv.width = have.im.naturalWidth; cv.height = have.im.naturalHeight; cv.getContext("2d").drawImage(have.im, 0, 0); el.append(cv); }
@@ -492,7 +500,10 @@ if (s.best < 2) layer(s, "s", 2); layer(s, "l", 3);
     if (p.s < .85) { cam.x = cellX(best[0]); cam.y = cellY(...best); }
     claim(best.join(":")); wake();
   }
-  function label() { $("place").textContent = `${cur + 1} of ${N}`; $("prev").disabled = cur === 0; $("next").disabled = cur === N - 1; }
+  function label() { const b = document.createElement("b"), n = document.createElement("span"), count = `${cur + 1} of ${N}`;
+    b.textContent = day(cur) || count; n.textContent = day(cur) ? count : ""; $("place").replaceChildren(b, n);
+    $("note").textContent = photos[cur].t || "";
+    $("prev").disabled = cur === 0; $("next").disabled = cur === N - 1; }
 
   function openPhoto(el) {
     const b = pose(cellX(el.c), cellY(el.c, el.r), zoom.x), k = lifted.get(el.key)?.s.x ?? 1;
